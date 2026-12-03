@@ -10,7 +10,7 @@ import math
 import numpy as np
 
 
-def blend_chunk(actions, cursor, current_frame, old_action, steps, horizon):
+def blend_chunk(actions, cursor, current_frame, old_action, steps, horizon, *, cosine=False):
     result=np.array(actions,dtype=float,copy=True)
     start=max(cursor,math.ceil(current_frame))
     count=0
@@ -29,6 +29,9 @@ def blend_chunk(actions, cursor, current_frame, old_action, steps, horizon):
     overlap=len(future)
     for i,(frame,old) in enumerate(future):
         weight=i/(overlap-1) if overlap>1 else 0.
+        if cosine:
+            # Keep the blend weight slope zero at both ends.
+            weight=.5-.5*math.cos(math.pi*weight)
         result[frame-cursor]=(1-weight)*old+weight*result[frame-cursor]
         count+=1
     return result,count

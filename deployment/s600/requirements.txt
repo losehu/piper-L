@@ -1,0 +1,7 @@
+numpy==1.26.4
+Pillow==11.3.0
+websockets==15.0.1
+msgpack==1.1.0
+python-can==4.6.1
+pyrealsense2==2.59.2.11152
+typing-extensions==4.15.0

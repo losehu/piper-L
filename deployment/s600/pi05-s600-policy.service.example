@@ -1,0 +1,14 @@
+[Unit]
+Description=PiPER-L S600 Pi0.5 2000 BPU policy service
+
+[Service]
+Type=simple
+User=SET_BOARD_USER
+WorkingDirectory=/opt/piper-L/deployment
+ExecStart=/opt/piper-L/deployment/run_pi05_s600.sh serve
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

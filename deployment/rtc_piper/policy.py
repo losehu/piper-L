@@ -1,6 +1,7 @@
 """30Hz RTC-Anything time axis with Kai0-style linear chunk transitions."""
 import importlib.util
 from collections import deque
+from functools import partial
 import json
 import math
 from pathlib import Path
@@ -9,7 +10,7 @@ import time
 
 import numpy as np
 from rtc_piper.observations import NotReady
-from rtc_piper.smoothing import bridge_chunk,CriticallyDampedFilter
+from rtc_piper.smoothing import blend_chunk,bridge_chunk,CriticallyDampedFilter
 
 
 class ActionRejection(RuntimeError):
@@ -53,9 +54,17 @@ class Timeline:
         spec = importlib.util.spec_from_file_location('upstream_rtc_anything',path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        self.buffer = module.RealTimeChunkingBuffer(chunk_size=config['execute_horizon'])
-        self.peek = module.RealTimeChunkingBuffer(chunk_size=config['execute_horizon'])
-        self.old = module.RealTimeChunkingBuffer(chunk_size=config['execute_horizon'])
+        execution_horizon = config['execute_horizon']
+        self.smoothing_horizon = config.get('chunk_smoothing_horizon', execution_horizon)
+        self.bridge = (partial(blend_chunk, cosine=True)
+                       if config.get('chunk_smoothing_method') == 'cosine_blend'
+                       else bridge_chunk)
+        if not execution_horizon <= self.smoothing_horizon <= config.get('action_horizon', 50):
+            raise ValueError('Chunk smoothing horizon must be within the predicted action chunk')
+        self.buffer = module.RealTimeChunkingBuffer(chunk_size=execution_horizon)
+        self.peek = module.RealTimeChunkingBuffer(chunk_size=execution_horizon)
+        # Extra predicted frames inform a splice only when a fresh chunk arrives.
+        self.old = module.RealTimeChunkingBuffer(chunk_size=self.smoothing_horizon)
         self.config, self.epoch = config,float(epoch)
         self.initial_action=None if initial_action is None else np.array(initial_action,dtype=float,copy=True)
         self.has_prediction=False
@@ -74,8 +83,8 @@ class Timeline:
         old_action=(lambda _:self.initial_action) if bootstrap else self.old.get_action
         blended=0
         if self.config.get('smoothing_enabled',True):
-            actions,blended=bridge_chunk(actions,cursor,(now-self.epoch)*30,old_action,
-                                        self.config['chunk_smoothing_steps'],self.config['execute_horizon'])
+            actions,blended=self.bridge(actions,cursor,(now-self.epoch)*30,old_action,
+                                        self.config['chunk_smoothing_steps'],self.smoothing_horizon)
         # A cubic tangent correction can overshoot its endpoints. The same full
         # firmware command bounds apply after the splice, before any execution.
         bounded=validate_actions(actions,self.config)
@@ -115,7 +124,9 @@ class Client:
                           proxy=None,compression=None,max_size=8*1024**2,open_timeout=3,
                           close_timeout=1,ping_interval=None)
         self.metadata = self.codec.unpackb(self.ws.recv(timeout=3))
-        if (self.metadata.get('model')!='pi05_piper_grasp_%d'%config['model_step']
+        expected = config.get('policy_model', 'pi05_piper_grasp_%d' % config['model_step'])
+        self.raw_camera_frames = config.get('policy_raw_camera_frames', False)
+        if (self.metadata.get('model') != expected
                 or self.metadata.get('training_updates')!=config['model_step']
                 or self.metadata.get('source_checkpoint_index')!=config['checkpoint_index']
                 or self.metadata.get('action_horizon')!=50
@@ -132,7 +143,8 @@ class Client:
         payload = dict(state=observation.state.astype(np.float32),prompt=prompt,
                        request_id=self.request_id,observed_at=observation.t)
         for key,image in observation.images.items():
-            payload[key] = resize_with_pad(image,224,224)
+            payload[key] = (np.ascontiguousarray(image) if self.raw_camera_frames
+                            else resize_with_pad(image,224,224))
         self.ws.send(self.codec.packb(payload))
         raw = self.ws.recv(timeout=2)
         if isinstance(raw,str): raise RuntimeError(raw)
@@ -242,6 +254,12 @@ class Producer:
         record['execution_settings']={key:self.timeline.config[key] for key in
             ['fps','control_hz','execute_horizon','chunk_smoothing_method',
              'chunk_smoothing_steps','command_filter_tau_s','model_step','checkpoint_index','checkpoint']}
+        config = self.timeline.config
+        if 'chunk_smoothing_horizon' in config:
+            record['execution_settings'].update(
+                chunk_smoothing_horizon=config['chunk_smoothing_horizon'],
+                policy_joint_speed_deg_s=config['policy_joint_speed_deg_s'],
+                gripper_force_n=config['gripper_force_n'])
         record['policy_metadata']=getattr(self.client,'metadata',{})
         for name,values in [('request_rtt',self.latencies),('capture_to_action',self.capture_latencies)]:
             if values:

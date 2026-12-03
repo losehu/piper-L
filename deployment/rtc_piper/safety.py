@@ -32,7 +32,7 @@ def damped_stop(channel):
     return dict(sent=sent, errors=errors, hardware_acknowledged=False)
 
 
-def supervisor(parent, flags, heartbeat, policy_time, startup_deadline, channel,policy_timeout_s=.8):
+def supervisor(parent, flags, heartbeat, policy_time, startup_deadline, channel,policy_timeout_s=.8,stop_action=damped_stop,terminal_only=False):
     stop, armed, running, ready, closed, terminal_keys = flags
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, lambda *_:setattr(stop, 'value', 1))
@@ -40,16 +40,22 @@ def supervisor(parent, flags, heartbeat, policy_time, startup_deadline, channel,
     terminal = None
     reason, last_key, pending = '', None, b''
     try:
-        child = subprocess.Popen([sys.executable, '-u', '-m', 'rtc_piper.keys'],
-                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        if not terminal_only:
+            child = subprocess.Popen([sys.executable, '-u', '-m', 'rtc_piper.keys'],
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         begun = time.monotonic()
         try:
             terminal = os.open('/dev/tty', os.O_RDONLY | os.O_NONBLOCK)
         except OSError:
             pass
+        if terminal_only:
+            if terminal is None:
+                raise RuntimeError('S600 control requires an interactive terminal')
+            disconnect = select.poll()
+            disconnect.register(terminal, select.POLLHUP | select.POLLERR | select.POLLNVAL)
         while not closed.value:
             now = time.monotonic()
-            if select.select([child.stdout], [], [], 0)[0]:
+            if child is not None and select.select([child.stdout], [], [], 0)[0]:
                 pending += os.read(child.stdout.fileno(), 8192)
                 while b'\n' in pending:
                     line, pending = pending.split(b'\n', 1)
@@ -65,11 +71,14 @@ def supervisor(parent, flags, heartbeat, policy_time, startup_deadline, channel,
                 if any(key in data for key in (b' ', b'\x1b', b'\x03')):
                     reason = 'Terminal Escape/Space/Ctrl+C'
                     stop.value = 1
-            if child.poll() is not None:
+            if terminal_only and disconnect.poll(0):
+                raise RuntimeError('Control terminal disconnected')
+            if child is not None and child.poll() is not None:
                 raise RuntimeError('Global keyboard process exited')
-            if (last_key is None and now-begun > 5) or (last_key is not None and now-last_key > .5):
+            if not terminal_only and ((last_key is None and now-begun > 5)
+                                      or (last_key is not None and now-last_key > .5)):
                 raise RuntimeError('Global keyboard unavailable')
-            if last_key is not None and not stop.value:
+            if (terminal_only or last_key is not None) and not stop.value:
                 ready.value = 1
             if os.getppid() != parent:
                 reason = 'Controller process exited'
@@ -95,7 +104,7 @@ def supervisor(parent, flags, heartbeat, policy_time, startup_deadline, channel,
         # Latch precedes every I/O and the independently encoded damping path.
         if armed.value:
             stop.value = 1
-            result = damped_stop(channel)
+            result = stop_action(channel)
             print('STOP:', reason or 'Requested/closed', result, flush=True)
         if child:
             child.terminate()
@@ -106,8 +115,8 @@ def supervisor(parent, flags, heartbeat, policy_time, startup_deadline, channel,
 
 
 class Guard:
-    def __init__(self, channel,policy_timeout_s=.8):
-        if channel != 'can1':
+    def __init__(self, channel,policy_timeout_s=.8,stop_action=damped_stop,terminal_only=False):
+        if stop_action is damped_stop and channel != 'can1':
             raise ValueError('This deployment is bound to the verified follower can1')
         if not .2<=policy_timeout_s<=60:raise ValueError('Invalid policy watchdog budget')
         self.policy_timeout_s=float(policy_timeout_s)
@@ -119,14 +128,14 @@ class Guard:
         self.startup_deadline = ctx.RawValue('d', float('inf'))
         self.process = ctx.Process(target=supervisor,
             args=(os.getpid(), self.flags, self.heartbeat, self.policy_time,
-                  self.startup_deadline, channel,self.policy_timeout_s), daemon=False)
+                  self.startup_deadline, channel,self.policy_timeout_s,stop_action,terminal_only), daemon=False)
 
     def start(self):
         self.process.start()
         until = time.monotonic()+6
         while not self.ready.value:
             if self.stop.value or not self.process.is_alive() or time.monotonic()>until:
-                raise RuntimeError('Global emergency-stop keyboard did not become ready')
+                raise RuntimeError('Emergency-stop supervisor did not become ready')
             time.sleep(.01)
 
     def check(self):

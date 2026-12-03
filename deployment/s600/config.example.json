@@ -1,0 +1,36 @@
+{
+  "runtime_root": "/opt/drobotics/oellm_runtime_s600",
+  "protocol_dir": "/opt/drobotics/pi05_s600/case_client/client",
+  "model_dir": "../../artifacts/s600/bpu_model_002000",
+  "channel": "can0",
+  "adapter_serial": "SET_YOUR_USB_CAN_ID_SERIAL",
+  "cameras": {
+    "cam0": "SET_WRIST_CAMERA_SERIAL",
+    "cam1": "SET_TOP_LEFT_CAMERA_SERIAL",
+    "cam2": "SET_TOP_RIGHT_CAMERA_SERIAL"
+  },
+  "camera_resolution": [
+    1280,
+    720
+  ],
+  "home_joint_deg": [
+    -90,
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "policy_port": 8000,
+  "runtime_port": 30005,
+  "rtc": {
+    "chunk_smoothing_horizon": 34,
+    "chunk_smoothing_steps": 22,
+    "command_filter_tau_s": 0.145
+  },
+  "gripper_force_n": 3.0,
+  "task_texts": {
+    "put_into_basket": "Put the takeout parcel into the basket. Approach the parcel outside the basket with the gripper open. Align and grasp it securely, lift and carry it over the basket opening, lower it inside, release it, and withdraw the gripper.",
+    "take_out_of_basket": "Take the takeout parcel out of the basket and set it on the floor outside. Approach the parcel inside with the gripper open, align and grasp it securely, lift it clear of the rim, carry it over the floor outside, lower and release it, then withdraw the gripper."
+  }
+}

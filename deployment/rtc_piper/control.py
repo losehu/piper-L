@@ -158,7 +158,22 @@ def confirm_policy_hold(arm, cameras, bank, guard, hold, config):
     raise RuntimeError('High-follow hold did not become freshly stable within 2s')
 
 
+def check_teach_mode(arm):
+    packet = arm.arm.get_arm_status()
+    if packet is None:
+        raise NotReady('Waiting for arm control-mode feedback')
+    mode, teach = int(packet.msg.ctrl_mode), int(packet.msg.teach_status)
+    if mode == 2 or teach in (1, 3, 4, 5, 7):
+        raise RuntimeError(
+            f'机械臂处于拖动示教状态（ctrl_mode={mode}, teach_status={teach}）。'
+            '请在机械臂本体退出示教，再启动推理。'
+        )
+
+
 def prepare(arm, cameras, bank, guard, starts, config):
+    check_teaching = config.get('inference_backend') == 's600-bpu'
+    if check_teaching:
+        check_teach_mode(arm)
     state,stamps=bank.live();check_state(state,config)
     _,goal=choose_start(state,starts,config)
     bounded_state=state.copy()
@@ -194,6 +209,8 @@ def prepare(arm, cameras, bank, guard, starts, config):
     except BaseException as error:
         trace.update(status='failed',reason=str(error));raise
     finally:_write_recovery(trace)
+    if check_teaching:
+        check_teach_mode(arm)
     arm.set_control_profile('prepare')
     hold=state.copy()
     hold[:6]=np.clip(hold[:6],config['policy_command_lower_rad'],config['policy_command_upper_rad'])
@@ -202,8 +219,11 @@ def prepare(arm, cameras, bank, guard, starts, config):
     enabled_after=time.time()
     until=time.monotonic()+2
     next_enable=0
+    feedback='Waiting for distinct driver and arm status frames'
     while True:
         guard.check();cameras.check()
+        if check_teaching:
+            check_teach_mode(arm)
         now=time.monotonic()
         arm.joints(hold[:6])  # Keep the measured hold streaming while enabling.
         if now>=next_enable:
@@ -211,9 +231,15 @@ def prepare(arm, cameras, bank, guard, starts, config):
         try:
             code,enabled=arm.status(require_enabled=False,after=enabled_after)
             packet=arm.arm.get_arm_status()
-            if all(enabled) and int(packet.msg.ctrl_mode)==1 and int(packet.msg.mode_feedback)==1:break
-        except NotReady:pass
-        if now>until:raise RuntimeError('Fresh CAN/MOVEJ enable confirmation timed out')
+            mode, motion = int(packet.msg.ctrl_mode), int(packet.msg.mode_feedback)
+            if all(enabled) and mode == 1 and motion == 1:
+                break
+            pending_joints = [i for i, ready in enumerate(enabled, 1) if not ready]
+            feedback = f'ctrl_mode={mode}, mode_feedback={motion}, pending_joints={pending_joints}'
+        except NotReady as pending:
+            feedback = str(pending)
+        if now>until:
+            raise RuntimeError(f'Fresh CAN/MOVEJ enable confirmation timed out ({feedback})')
         time.sleep(max(0,1/120-(time.monotonic()-now)))
     print('已确认保持当前姿态并使能；准备阶段夹爪不动作。',flush=True)
     settling=Settling()

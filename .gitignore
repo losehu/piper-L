@@ -51,3 +51,9 @@ id_rsa*
 id_ed25519*
 credentials.json
 .DS_Store
+
+# S600 device configuration, build and model bundles
+.s600-venv/
+/deployment/s600/config.json
+*.hbm
+*.hbo

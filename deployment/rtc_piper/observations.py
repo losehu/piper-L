@@ -1,6 +1,7 @@
 """Native RealSense images and capture-aligned SDK feedback, without ROS."""
 from collections import deque
 from dataclasses import dataclass
+from itertools import product
 import threading
 import time
 
@@ -22,10 +23,10 @@ class Observation:
 
 
 class CaptureBank:
-    def __init__(self):
+    def __init__(self, camera_names=('cam0','cam1')):
         self.lock = threading.Lock()
         self.states = {key:deque(maxlen=256) for key in ['j12','j34','j56','grip']}
-        self.images = {key:deque(maxlen=16) for key in ['cam0','cam1']}
+        self.images = {key:deque(maxlen=16) for key in camera_names}
 
     def state(self, key, stamp, values):
         values = np.asarray(values, dtype=float)
@@ -53,30 +54,40 @@ class CaptureBank:
     def observation(self, now=None):
         now = time.monotonic() if now is None else now
         with self.lock:
-            images = {key:[frame for frame in values
-                           if -.01 <= now-frame[0] <= .2 and 0 <= now-frame[1] <= .2]
-                      for key,values in self.images.items()}
-            pairs = [(a,b) for a in images['cam0'] for b in images['cam1']
-                     if abs(a[0]-b[0]) <= .025]
-            if not pairs:
-                raise NotReady('Waiting for a fresh camera pair within 25ms',self._diagnostics(now))
-            a,b = max(pairs, key=lambda p:(min(p[0][0],p[1][0]),-abs(p[0][0]-p[1][0])))
-            rows = [min(values, key=lambda v:abs(v[0]-a[0]), default=None)
+            tracks = self._fresh_images(now)
+            selected = None
+            best = (-float('inf'), 0.)
+            for frames in product(*tracks):
+                times = [frame[0] for frame in frames]
+                oldest = min(times)
+                skew = max(times)-oldest
+                score = (oldest,-skew)
+                if skew <= .025 and score > best:
+                    selected, best = frames, score
+            if selected is None:
+                kind = 'a fresh camera pair' if len(self.images) == 2 else 'synchronized local cameras'
+                raise NotReady(f'Waiting for {kind} within 25ms',self._diagnostics(now))
+            stamp = selected[0][0]
+            rows = [min(values, key=lambda v:abs(v[0]-stamp), default=None)
                     for values in self.states.values()]
-        if any(row is None or abs(row[0]-a[0]) > .05 for row in rows):
+        if any(row is None or abs(row[0]-stamp) > .05 for row in rows):
             raise NotReady('No measured state within 50ms of image capture',self.diagnostics(now))
         state = np.concatenate([row[1] for row in rows])
-        return Observation(a[0], state, dict(cam0=a[2],cam1=b[2]),
+        return Observation(stamp, state, {key:frame[2] for key,frame in zip(self.images,selected)},
                            np.array([row[0] for row in rows]))
+
+    def _fresh_images(self, now):
+        return [[frame for frame in values
+                 if -.01<=now-frame[0]<=.2 and 0<=now-frame[1]<=.2]
+                for values in self.images.values()]
 
     def _diagnostics(self,now):
         images={name:dict(buffered=len(values),
                          capture_age_ms=1000*(now-values[-1][0]) if values else None,
                          arrival_age_ms=1000*(now-values[-1][1]) if values else None)
                 for name,values in self.images.items()}
-        recent={name:[v for v in values if -.01<=now-v[0]<=.2 and 0<=now-v[1]<=.2]
-                for name,values in self.images.items()}
-        skew=min((abs(a[0]-b[0]) for a in recent['cam0'] for b in recent['cam1']),default=None)
+        skew=min((max(v[0] for v in group)-min(v[0] for v in group)
+                  for group in product(*self._fresh_images(now))),default=None)
         return dict(images=images,min_fresh_pair_skew_ms=skew*1000 if skew is not None else None,
                     state_age_ms={name:1000*(now-values[-1][0]) if values else None
                                   for name,values in self.states.items()})
@@ -106,7 +117,8 @@ class RealSense:
             import pyrealsense2 as rs
             pipe, config = rs.pipeline(), rs.config()
             config.enable_device(serial)
-            config.enable_stream(rs.stream.color,640,480,rs.format.rgb8,30)
+            width, height = self.config.get('camera_resolution', (640,480))
+            config.enable_stream(rs.stream.color,width,height,rs.format.rgb8,30)
             profile = pipe.start(config)
             device=profile.get_device()
             with self.stats_lock:

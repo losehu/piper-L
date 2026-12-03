@@ -21,6 +21,10 @@ VPP2 选择 **2250 检查点**、**5 步去噪**、32 帧动作。当前部署�
 | [`docs/`](docs/) | 训练和部署说明、上游版本与第三方许可证 |
 | `deployment/vendor/`、`training/vendor/` | 实际使用的第三方源码快照及依赖锁文件 |
 
+## RDK S600 三相机筐任务
+
+[部署与调参 skill](.agents/skills/piper-s600-deploy/SKILL.md) 记录 π0.5 2000-step 装筐／取筐的 HBM 交叉编译、BPU 推理服务、RTC 换段和离线验证。板端使用 `deployment/run_pi05_s600.sh`，其 `check`、`sensors` 和 `run` 分别用于录制样本校验、实机只读传感器校验和实际动作。
+
 ## 不随 Git 上传的内容
 
 原始 HDF5、LeRobot 数据、图像/视频、模型权重、归一化资产、真实启动姿态、热身观测、环境、日志和机器私有配置都由 `.gitignore` 排除。`training/dataset_manifest.json` 只保存片段编号、裁剪区间、划分和文件哈希，不包含观测或动作数组。

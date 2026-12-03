@@ -187,13 +187,15 @@ def sensors(settings,seconds):
         if lock:lock.__exit__(None,None,None)
 
 
-def execute(settings):
+def execute(settings, *, bank=None, camera_type=None, starts=None, policy_factory=None,
+            interface_check=None, guard_factory=None):
     from rtc_piper.hardware import follower_lock,check_interface,SdkArm
     from rtc_piper.observations import CaptureBank,RealSense
     from rtc_piper.policy import Client
     from rtc_piper.safety import Guard,terminal_mode
     from rtc_piper.control import wait_ready,choose_start,prepare,run_policy
-    guard=Guard(settings['channel'],policy_timeout_s=settings.get('policy_timeout_s',.8));arm=cameras=lock=client=None
+    guard=(guard_factory or Guard)(settings['channel'],policy_timeout_s=settings.get('policy_timeout_s',.8))
+    arm=cameras=lock=client=None
     def signal_stop(*_):
         guard.stop.value=1
         if not guard.armed.value:raise KeyboardInterrupt
@@ -202,13 +204,15 @@ def execute(settings):
         guard.start()
         print('自动执行模式：预检通过即开始动作；Space/Esc/Ctrl+C 可取消或阻尼停止。',flush=True)
         candidate=follower_lock(settings);candidate.__enter__();lock=candidate
-        client=ensure_policy(settings,guard=guard,owns_hardware_lock=True)
+        client=(policy_factory or ensure_policy)(settings,guard=guard,owns_hardware_lock=True)
         guard.check()
-        check_interface(settings);settings=live_settings(settings)
-        bank=CaptureBank();arm=SdkArm(settings,bank,guard)
-        cameras=RealSense(settings,bank)
+        (interface_check or check_interface)(settings);settings=live_settings(settings)
+        bank=CaptureBank() if bank is None else bank
+        arm=SdkArm(settings,bank,guard)
+        cameras=(camera_type or RealSense)(settings,bank)
         state,stamps,code,enabled,obs=wait_ready(arm,cameras,bank,guard)
-        starts=json.loads((ROOT/'training_start_states.json').read_text())
+        if starts is None:
+            starts=json.loads((ROOT/'training_start_states.json').read_text())
         row,target=choose_start(state,starts,settings)
         if code==0 and any(enabled):raise RuntimeError('Arm already enabled by another session')
         print('当前六轴角度：',np.round(np.degrees(state[:6]),2),flush=True)
@@ -216,7 +220,9 @@ def execute(settings):
             settings['policy_command_lower_rad'],settings['policy_command_upper_rad']])).T,1).tolist(),flush=True)
         print('示范准备角度：',np.round(np.degrees(target[:6]),2),flush=True)
         print('即将自动恢复/对齐/执行。固件恢复可能失能下落，请提前承托并清空运动通路。',flush=True)
-        print('运行中全局 Space/Esc 或终端 Ctrl+C：固件阻尼停止。',flush=True)
+        stop_keys = ('当前终端 Space/Esc/Ctrl+C' if guard_factory is not None
+                     else '全局 Space/Esc 或终端 Ctrl+C')
+        print('运行中'+stop_keys+'：固件阻尼停止。',flush=True)
         guard.check()
         with terminal_mode(guard):
             after,previous=prepare(arm,cameras,bank,guard,starts,settings)
