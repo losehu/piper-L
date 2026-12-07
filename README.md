@@ -18,6 +18,7 @@ VPP2 选择 **2250 检查点**、**5 步去噪**、32 帧动作。当前部署�
 | [`deployment/realtime_vla_runtime/`](deployment/realtime_vla_runtime/) | realtime-vla 后端、派生权重转换、JAX/Triton 离线对比 |
 | [`preprocessing/`](preprocessing/) | 本次数据的首尾裁剪、第 76 段拆分、质量统计与筛选脚本 |
 | [`tools/`](tools/) | 环境安装、BF16 权重导出/增量恢复、私有运行资产生成 |
+| [`rl_co/`](rl_co/) | X1W 取放外卖袋 RL-Co 第二阶段（仿真 PPO + 真机 SFT，基于 RLinf）代码备份，训练未完成 |
 | [`docs/`](docs/) | 训练和部署说明、上游版本与第三方许可证 |
 | `deployment/vendor/`、`training/vendor/` | 实际使用的第三方源码快照及依赖锁文件 |
 

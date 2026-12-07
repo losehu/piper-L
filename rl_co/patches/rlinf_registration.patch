@@ -1,0 +1,115 @@
+diff --git a/requirements/install.sh b/requirements/install.sh
+index b573b04..d4980e8 100755
+--- a/requirements/install.sh
++++ b/requirements/install.sh
+@@ -139,7 +139,7 @@ NO_INSTALL_RLINF_CMD="--no-install-project"
+ SUPPORTED_TARGETS=("embodied" "agentic" "docs")
+ SUPPORTED_ENGINES=("sglang" "vllm" "phyai")
+ SUPPORTED_MODELS=("openvla" "openvla-oft" "openpi" "psi0" "pi0_fast" "gr00t" "gr00t_n1d6" "gr00t_n1d7" "dexbotic" "starvla" "lingbotvla" "lingbotvlav2" "dreamzero" "fastwam" "cosmos3" "qwen3_vl" "abot_m0" "molmoact2" "evo1" "diffusion" "sglang")
+-SUPPORTED_ENVS=("behavior" "maniskill_libero" "libero" "metaworld" "calvin" "isaaclab" "robocasa" "robocasa365" "franka" "franka-ros" "frankasim" "robotwin" "robodojo" "habitat" "opensora" "wan" "genesis" "geniesim" "xsquare_turtle2" "liberopro" "liberoplus" "roboverse" "embodichain" "d4rl" "mujoco_warp" "dosw1" "gim_arm" "so101" "lekiwi" "piper" "arx5" "yam" "dummy" "polaris" "supermimic" "simple" "robolab" "dexjoco")
++SUPPORTED_ENVS=("x1w" "behavior" "maniskill_libero" "libero" "metaworld" "calvin" "isaaclab" "robocasa" "robocasa365" "franka" "franka-ros" "frankasim" "robotwin" "robodojo" "habitat" "opensora" "wan" "genesis" "geniesim" "xsquare_turtle2" "liberopro" "liberoplus" "roboverse" "embodichain" "d4rl" "mujoco_warp" "dosw1" "gim_arm" "so101" "lekiwi" "piper" "arx5" "yam" "dummy" "polaris" "supermimic" "simple" "robolab" "dexjoco")
+ 
+ #=======================Utility Functions=======================
+ 
+@@ -2566,6 +2566,7 @@ install_openvla_model() {
+             install_common_embodied_deps
+             install_frankasim_env
+             ;;
++
+         franka)
+             create_and_sync_venv
+             install_common_embodied_deps
+@@ -2813,6 +2814,14 @@ EOF
+             install_flash_attn
+             install_roboverse_env
+             ;;
++        x1w)
++            # our simulator is an external MuJoCo package (~/x1w_collect): only the model stack
++            create_and_sync_venv
++            install_common_embodied_deps
++            uv pip install "rlinf-openpi==0.1.1"
++            install_flash_attn
++            ;;
++
+         franka)
+             create_and_sync_venv
+             install_common_embodied_deps
+diff --git a/rlinf/envs/__init__.py b/rlinf/envs/__init__.py
+index 123c37b..382d439 100644
+--- a/rlinf/envs/__init__.py
++++ b/rlinf/envs/__init__.py
+@@ -50,6 +50,7 @@ class SupportedEnvType(Enum):
+     ROBOLAB = "robolab"
+     SIMPLE = "simple"
+     G1_MIMIC = "g1_mimic"
++    X1W = "x1w"
+ 
+     @classmethod
+     def _missing_(cls, value: object) -> "SupportedEnvType | None":
+@@ -94,6 +95,10 @@ def get_env_cls(env_type: str, env_cfg=None):
+ 
+     env_type = SupportedEnvType(env_type)
+ 
++    if env_type == SupportedEnvType.X1W:
++        from rlinf.envs.sim.x1w.x1w_env import X1wEnv
++
++        return X1wEnv
+     if env_type == SupportedEnvType.MANISKILL:
+         if env_cfg.get("enable_offload", False):
+             from rlinf.envs.sim.maniskill.maniskill_offload_env import (
+diff --git a/rlinf/envs/action_utils.py b/rlinf/envs/action_utils.py
+index f1644a2..8ff2771 100644
+--- a/rlinf/envs/action_utils.py
++++ b/rlinf/envs/action_utils.py
+@@ -494,6 +494,10 @@ def prepare_actions(
+         chunk_actions = np.asarray(raw_chunk_actions, dtype=np.float32).copy()
+         if _is_openpi_family(model_type):
+             chunk_actions[..., -1] = (chunk_actions[..., -1] > 0.5).astype(np.float32)
++    elif env_type == SupportedEnvType.X1W:
++        # Absolute joint targets (rad) plus a gripper width in metres: X1wOutputs already converted the model's
++        # deltas back to absolutes, and the simulator clamps to the joint limits, so nothing is rescaled here.
++        chunk_actions = raw_chunk_actions
+     elif env_type == SupportedEnvType.SIMPLE:
+         chunk_actions = prepare_actions_for_simple(raw_chunk_actions)
+     else:
+diff --git a/rlinf/models/embodiment/openpi/dataconfig/__init__.py b/rlinf/models/embodiment/openpi/dataconfig/__init__.py
+index 99af83b..5302280 100644
+--- a/rlinf/models/embodiment/openpi/dataconfig/__init__.py
++++ b/rlinf/models/embodiment/openpi/dataconfig/__init__.py
+@@ -58,6 +58,9 @@ from rlinf.models.embodiment.openpi.dataconfig.isaaclab_dataconfig import (
+ from rlinf.models.embodiment.openpi.dataconfig.libero_dataconfig import (
+     LeRobotLiberoDataConfig,
+ )
++from rlinf.models.embodiment.openpi.dataconfig.x1w_dataconfig import (
++    LeRobotX1wDataConfig,
++)
+ from rlinf.models.embodiment.openpi.dataconfig.maniskill_dataconfig import (
+     LeRobotManiSkillDataConfig,
+ )
+@@ -339,6 +342,26 @@ _CONFIGS = [
+         log_interval=5,
+         save_interval=250,
+     ),
++    TrainConfig(
++        # Stage 2 of RL-Co for X1W: PPO in the MuJoCo sim + an SFT term on the real demonstrations.
++        # action_horizon and the transforms must match the SFT run (x1w_sim2real_pi05_20261203).
++        name="pi05_x1w_sim_real_co_training",
++        model=pi0_config.Pi0Config(pi05=True, action_horizon=50),
++        data=LeRobotX1wDataConfig(
++            repo_id="local/x1w_real",
++            base_config=DataConfig(prompt_from_task=False),
++            assets=AssetsConfig(assets_dir="{assets_dir}", asset_id="shared_sim_real"),
++        ),
++        weight_loader=weight_loaders.CheckpointWeightLoader("no_jax_weights"),
++        seed=0,
++        batch_size=16,
++        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
++        ema_decay=0.999,
++        num_workers=8,
++        num_train_steps=5_000,
++        log_interval=5,
++        save_interval=250,
++    ),
+     TrainConfig(
+         name="pi05_maniskill_sim_real_co_training",
+         model=pi0_config.Pi0Config(

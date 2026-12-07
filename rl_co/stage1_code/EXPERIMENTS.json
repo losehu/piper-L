@@ -1,0 +1,91 @@
+{
+ "common": {
+  "action_horizon": 50,
+  "ema": 0.999,
+  "num_workers": 32,
+  "checkpoint_base_dir": "/data/nvme1/lingfang/x1w_sim2real_pi05_20261203_checkpoints"
+ },
+ "e1_sim_only": {
+  "train": "train_sim",
+  "init": "pi05_base",
+  "steps": 30000,
+  "batch_size": 128,
+  "peak_lr": 5e-05,
+  "warmup_steps": 1000,
+  "save_interval": 1000,
+  "stop_metric": "sim/action_mae",
+  "min_step": 6000,
+  "window": 3,
+  "rel": 0.03
+ },
+ "e2_sim_then_real": {
+  "train": "train_real",
+  "init": "best:e1_sim_only",
+  "steps": 20000,
+  "batch_size": 64,
+  "peak_lr": 2.5e-05,
+  "warmup_steps": 500,
+  "save_interval": 500,
+  "stop_metric": "real/action_mae",
+  "min_step": 3000,
+  "window": 4,
+  "rel": 0.02
+ },
+ "e3_real_only": {
+  "train": "train_real",
+  "init": "pi05_base",
+  "steps": 20000,
+  "batch_size": 64,
+  "peak_lr": 2.5e-05,
+  "warmup_steps": 500,
+  "save_interval": 500,
+  "stop_metric": "real/action_mae",
+  "min_step": 3000,
+  "window": 4,
+  "rel": 0.02
+ },
+ "e4_cotrain": {
+  "train": "train_mix",
+  "init": "pi05_base",
+  "steps": 30000,
+  "batch_size": 128,
+  "peak_lr": 5e-05,
+  "warmup_steps": 1000,
+  "save_interval": 500,
+  "stop_metric": "real/action_mae",
+  "min_step": 3000,
+  "window": 4,
+  "rel": 0.02
+ },
+ "e4_cotrain_ckpts": {
+  "train": "train_mix",
+  "init": "pi05_base",
+  "steps": 30000,
+  "batch_size": 128,
+  "peak_lr": 5e-05,
+  "warmup_steps": 1000,
+  "save_interval": 500,
+  "stop_metric": "real/action_mae",
+  "min_step": 1000000000,
+  "window": 4,
+  "rel": 0.02,
+  "keep_all": true,
+  "max_step": 10000,
+  "note": "E4 rerun with identical settings (LR schedule over 30000 steps), stopped at a fixed 10000 steps; EMA params of every 500-step checkpoint kept for coverage-reliability checkpoint selection (arXiv 2611.01565) before RL-Co stage 2"
+ },
+ "e4b_cotrain_prop": {
+  "train": "train_all",
+  "init": "pi05_base",
+  "steps": 20000,
+  "batch_size": 128,
+  "peak_lr": 5e-05,
+  "warmup_steps": 1000,
+  "save_interval": 500,
+  "stop_metric": "real/action_mae",
+  "stop_metrics": ["real/action_mae", "real/flow_loss"],
+  "min_step": 3000,
+  "window": 4,
+  "rel": 0.02,
+  "note": "Fair-ratio redo of E4: sim and real pooled into one index space and sampled uniformly, so each batch holds them at their natural frame ratio (sim 3099146 / real 227334 = 93.2% / 6.8%) instead of the forced 50/50 of train_mix. Same init, batch, LR, warmup, shared norm stats and validation set as e4_cotrain; LR cosine decays over the preset 20000 steps. Early stop needs BOTH the real normalized action MAE and the real validation flow loss to plateau; best checkpoint still picked by real/action_mae so it is comparable with E2/E3/E4."
+ }
+}
