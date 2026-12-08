@@ -1,8 +1,11 @@
 """X1W takeaway-bag manipulation as an RL environment for RLinf (stage 2 of RL-Co).
 
 The simulator is the MuJoCo package used to collect the SFT data (~/x1w_collect): a wheel-legged robot with a Piper-L
-arm, a takeaway bag, 12 indoor/outdoor scenes and 16 bag colours. Episodes are rebuilt from a seed, so an RL episode
-is drawn from the same distribution as the demonstrations, with the bag, scene and colour randomized per reset.
+arm, a takeaway bag, 12 indoor/outdoor scenes and 16 bag colours. Episodes are drawn from a seed, so an RL episode
+comes from the same distribution as the demonstrations: the robot's start pose, the bag's pose and the prop layout
+are redrawn every reset, and the scene and bag colour -- the parts baked into the compiled model -- every
+`scene_refresh_episodes` resets, which keeps the 32 simulators on 32 different scenes at any moment without
+recompiling a model per episode (see `_OneSim`).
 
 Scope for RL (as agreed): rigid bag only; both tasks (forward = ground -> rear basket, reverse = basket -> ground);
 the base is held in place by its position controller, the policy only drives the arm and gripper.
@@ -20,6 +23,8 @@ released, -0.4 if it leaves the goal afterwards, 0 otherwise.
 
 from __future__ import annotations
 
+import contextlib
+import faulthandler
 import os
 import sys
 from typing import Optional, Union
@@ -63,7 +68,19 @@ def _share_one_gl_context() -> None:
     All our renderers are the same size, and MuJoCo uploads each model's GL objects into whatever context is
     current, so one context per process serves every model. free() is disabled: the context outlives the
     renderers that borrow it and is released when the process exits.
+
+    Sharing the context also makes `Renderer.render` wrong, so it is patched here. render() does
+    make_current() and mjr_render(), but mjr_setBuffer -- which binds the renderer's offscreen framebuffer --
+    runs only in Renderer.__init__. Stock MuJoCo gets away with that because each renderer owns its context
+    and nothing else can rebind it. Under one shared context the renderer constructed last leaves *its* FBO
+    bound, so every other renderer draws into a framebuffer that is not its own, and a renderer freed in
+    between leaves the bound buffer deleted. Drawing against a deleted GPU buffer is what the driver reported
+    as `Xid 31 MMU Fault: ENGINE GRAPHICS ... faulted @ 0x0 FAULT_PDE ACCESS_TYPE_VIRT_READ`, followed by
+    `Xid 109 CTX SWITCH TIMEOUT` on the wedged channel -- the process then either aborts or spins in the
+    driver forever, which were the two failure modes seen. Rebinding before every render costs a
+    glBindFramebuffer and makes the sharing sound.
     """
+    import mujoco
     from mujoco.rendering.classic import renderer as _r
 
     if getattr(_r.gl_context, "_x1w_shared", False):
@@ -81,6 +98,17 @@ def _share_one_gl_context() -> None:
 
     _r.gl_context.GLContext = _SharedGLContext
     _r.GLContext = _SharedGLContext
+
+    original_render = _r.Renderer.render
+
+    def render(self, *args, **kwargs):
+        if self._gl_context is not None:
+            self._gl_context.make_current()
+        if self._mjr_context is not None:
+            mujoco.mjr_setBuffer(mujoco.mjtFramebuffer.mjFB_OFFSCREEN, self._mjr_context)
+        return original_render(self, *args, **kwargs)
+
+    _r.Renderer.render = render
     _r.gl_context._x1w_shared = True
 
 
@@ -132,8 +160,67 @@ def _free_renderer(r) -> None:
             gl.free()
 
 
+# --------------------------------------------------------------------------------------- render watchdog
+_RENDERER_BUILDS = [0]
+
+
+def _start_render_watchdog(timeout_s: float) -> None:
+    """Nothing to start: the watchdog is armed per render by `_watch_render`. Kept for the log line."""
+
+
+@contextlib.contextmanager
+def _watch_render(what: str, timeout_s: float):
+    """Turn a renderer that stops making progress into a loud, fast failure.
+
+    The GL driver can spin inside render() forever: it did, for 2.5 h at 100% CPU and 0% GPU, without a log
+    line or an exception, and the whole 8-worker run sat there with it.
+
+    This has to be `faulthandler.dump_traceback_later`, not a watchdog thread. `mjr_render` is a C call that
+    holds the GIL, so while it spins no Python thread can run at all -- a threading.Thread watchdog never
+    fires on precisely the failure it exists for (observed: a worker hung 5+ minutes with a 120 s thread
+    watchdog armed, which is what sent this to the C implementation). faulthandler runs its timer in a C
+    thread, dumps every thread's stack and _exit()s without needing the interpreter, so Ray reports a dead
+    worker in seconds instead of a silent stall.
+    """
+    if timeout_s <= 0:
+        yield
+        return
+    faulthandler.dump_traceback_later(timeout_s, exit=True)
+    try:
+        yield
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+
+
+def _gpu_mem_note() -> str:
+    """Free/total memory of the GPU this worker renders on, read through NVML.
+
+    NVML, not torch.cuda: the env workers are deliberately CPU-only and creating a CUDA context in each of them
+    just to read a number would cost ~300 MiB per worker on the card we are trying not to exhaust.
+    """
+    try:
+        import pynvml
+
+        pynvml.nvmlInit()
+        h = pynvml.nvmlDeviceGetHandleByIndex(int(os.environ.get("MUJOCO_EGL_DEVICE_ID", "0")))
+        info = pynvml.nvmlDeviceGetMemoryInfo(h)
+        return f", gpu_used={info.used / 2 ** 30:.1f}/{info.total / 2 ** 30:.1f}GiB"
+    except Exception:  # noqa: BLE001 - a log decoration is never worth an exception
+        return ""
+
+
+
 class _OneSim:
-    """One simulator: episode setup, 30 Hz chunk execution, cameras and the sparse reward."""
+    """One simulator: episode setup, 30 Hz chunk execution, cameras and the sparse reward.
+
+    The compiled scene outlives the episode. `Episode.start()` redraws everything that makes an episode an
+    episode -- the robot's start pose, the bag's pose, the prop layout -- from the episode's own rng, and
+    touches nothing in the compiled model, so the same `MjModel` serves many episodes and the renderer built
+    on it can stay. Only the parts baked into the MJCF (which scene, which textures and props, the bag colour)
+    need a recompile, and those are refreshed every `scene_refresh_episodes` episodes. That is what keeps the
+    number of mjrContexts this worker creates in the low tens rather than in the thousands; see
+    `_start_render_watchdog` for why that matters.
+    """
 
     def __init__(self, env: "X1wEnv", index: int):
         self.env = env
@@ -144,42 +231,96 @@ class _OneSim:
         self.steps = 0
         self.broken = False
         self._last = None
+        self.episodes_on_scene = 0
+        self._force_new_scene = True
 
     def reseed(self):
         """Restart this simulator's episode stream. Evaluation calls it so every pass sees the same scenes."""
         self.rng = np.random.default_rng(self.env.seed * 1000 + self.index)
+        # A replayed pass has to see the same scenes, not whatever scene the previous pass happened to leave
+        # behind, so the next reset compiles a fresh one and the refresh cadence restarts with it.
+        self._force_new_scene = True
 
     # ---- setup -------------------------------------------------------------
-    def reset(self, seed: Optional[int] = None):
+    def _bind_renderer(self, ep):
+        """Build the one renderer this compiled scene will use."""
         import mujoco
 
+        if self.renderer is not None:
+            _free_renderer(self.renderer)
+            self.renderer = None
+        with _watch_render(f"env {self.index} renderer build", self.env.render_timeout_s):
+            self.renderer = mujoco.Renderer(ep.sim.m, height=self.env.image_size, width=self.env.image_size)
+            self.renderer.scene.flags[mujoco.mjtRndFlag.mjRND_FOG] = 1
+            for cam in ("head_rgb", "lower_rgb", "wrist_rgb"):   # warm up every camera: first render compiles shaders
+                self.renderer.update_scene(ep.sim.d, camera=cam)
+                self.renderer.render()
+        _RENDERER_BUILDS[0] += 1
+        logger.info(f"x1w env {self.index}: compiled a new scene (renderer #{_RENDERER_BUILDS[0]} in this "
+                    f"worker, seed={ep.seed}, colour={getattr(ep, 'bag_colour', '?')}" + _gpu_mem_note() + ")")
+
+    def _begin(self, ep, task, seed):
+        """Draw a fresh episode on an already-compiled scene.
+
+        Everything `start()` reads comes from `ep.rng`, which is reseeded here, so a seed still determines the
+        episode exactly as it did when every episode built its own Episode object. `Sim.reset()`, which
+        `start()` calls, already clears all of the control state the policy writes -- arm_ref, grip_target,
+        grip_ref, grip_squeeze, hold_pose, payload and the clock -- so the only things left to clear by hand
+        are the two the collection code carries on the Episode rather than the Sim.
+        """
+        ep.task, ep.seed = task, seed
+        ep.rng = np.random.default_rng(seed)
+        ep.nav_target = ep.nav_pose = None
+        ep.info = dict(task=task, seed=seed, bag=ep.bag)
+        ep.rec = type(ep.rec)(ep.sim)        # the old one holds the previous episode's rows and clock
+        ep.sim.arm_traj = None               # Sim.reset() does not clear it and start() settles with it
+        ep.start()
+        if task == "forward" and getattr(ep, "no_nav", False):
+            ep.sim.hold_pose = None          # hold the base where it stands, as in the no-nav demos
+            ep.advance(0.3)
+        ep.sim.recorder = None
+
+    def _new_scene(self, task, seed):
         Episode, FPS, HOME = self.env._x1w
+        if self.renderer is not None:        # free the GL side before the model it was built from goes away
+            _free_renderer(self.renderer)
+            self.renderer = None
+        self.ep = None
+        ep = Episode(task, seed, self.env.bag)
+        self._begin(ep, task, seed)
+        self.ep = ep
+        self._bind_renderer(ep)
+        self.episodes_on_scene = 1
+        self._force_new_scene = False
+
+    def reset(self, seed: Optional[int] = None):
+        refresh = self.env.scene_refresh_episodes
+        stale = refresh > 0 and self.episodes_on_scene >= refresh
+        fresh = self.ep is None or self._force_new_scene or stale
+        failures = 0
         for attempt in range(self.env.max_reset_attempts):
             task = self.env.tasks[int(self.rng.integers(len(self.env.tasks)))]
             s = int(seed if seed is not None else self.rng.integers(*self.env.seed_range))
+            # A flex bag bakes a task-dependent squeeze force into the Episode, so it cannot change direction
+            # on a reused one. The rigid bag RL uses can.
+            use_fresh = fresh or (self.env.bag != "rigid" and self.ep is not None and task != self.ep.task)
             try:
-                ep = Episode(task, s, self.env.bag)
-                ep.start()
-                if task == "forward" and getattr(ep, "no_nav", False):
-                    ep.sim.hold_pose = None          # hold the base where it stands, as in the no-nav demos
-                    ep.advance(0.3)
-                ep.sim.recorder = None
+                if use_fresh:
+                    self._new_scene(task, s)
+                else:
+                    self._begin(self.ep, task, s)
+                    self.episodes_on_scene += 1
                 break
             except Exception as e:  # noqa: BLE001 - an infeasible seed is skipped, as during collection
                 logger.debug(f"x1w env {self.index}: seed {s} failed ({type(e).__name__}: {e})")
+                failures += 1
+                if not fresh and failures >= 3:
+                    fresh = True       # the scene itself may be what no bag pose fits: compile another one
         else:
             raise RuntimeError(f"no feasible episode after {self.env.max_reset_attempts} seeds")
-        self.ep, self.task, self.seed_used = ep, task, s
-        self.prompt = self.env.prompts[task]
-        if self.renderer is None or self.renderer.model is not ep.sim.m:
-            if self.renderer is not None:
-                _free_renderer(self.renderer)
-                self.renderer = None
-            self.renderer = mujoco.Renderer(ep.sim.m, height=self.env.image_size, width=self.env.image_size)
-            self.renderer.scene.flags[mujoco.mjtRndFlag.mjRND_FOG] = 1
-            for cam in ("head_rgb", "lower_rgb", "wrist_rgb"):     # warm up every camera: first render compiles shaders
-                self.renderer.update_scene(ep.sim.d, camera=cam)
-                self.renderer.render()
+        ep = self.ep
+        self.task, self.seed_used = ep.task, ep.seed
+        self.prompt = self.env.prompts[ep.task]
         self.steps = 0
         self.grasped = False
         self.placed = False
@@ -208,9 +349,10 @@ class _OneSim:
             return self._last                      # never render a diverged scene
         s = self.ep.sim
         imgs = {}
-        for name, cam in (("head", "head_rgb"), ("lower", "lower_rgb"), ("wrist", "wrist_rgb")):
-            self.renderer.update_scene(s.d, camera=cam)
-            imgs[name] = self.renderer.render().copy()
+        with _watch_render(f"env {self.index} observation", self.env.render_timeout_s):
+            for name, cam in (("head", "head_rgb"), ("lower", "lower_rgb"), ("wrist", "wrist_rgb")):
+                self.renderer.update_scene(s.d, camera=cam)
+                imgs[name] = self.renderer.render().copy()
         imgs["head"] = np.ascontiguousarray(np.rot90(imgs["head"], k=1))   # upright, as in the training data
         state = np.r_[s.d.qpos[s.aq], s.grip_width()].astype(np.float32)
         self._last = (imgs, state)
@@ -268,7 +410,7 @@ class _OneSim:
         # has to be able to earn the drop penalty, which terminating on the placement step would make unreachable.
         terminated = (success and self.env.terminate_on_success
                       and self.steps - self.placed_at >= self.env.success_dwell_steps)
-        info = dict(success=success, grasped=self.grasped, elapsed_steps=self.steps,
+        info = dict(success=success, grasped=self.grasped, at_goal=at_goal, elapsed_steps=self.steps,
                     task=self.task, seed=self.seed_used, diverged=self.broken)
         return r, terminated, truncated, info
 
@@ -286,6 +428,7 @@ class _OneSim:
         if self.renderer is not None:
             _free_renderer(self.renderer)
             self.renderer = None
+        self.ep = None
 
 
 class X1wEnv(gym.Env):
@@ -312,6 +455,19 @@ class X1wEnv(gym.Env):
         self.auto_reset = bool(cfg.get("auto_reset", True))
         self.ignore_terminations = bool(cfg.get("ignore_terminations", False))
         self.max_reset_attempts = int(cfg.get("max_reset_attempts", 20))
+        # How many episodes one compiled scene serves before a new one is drawn. Every recompile is a new
+        # MjModel and so a new mjrContext on the shared EGL context, and that churn is what the driver
+        # livelocked under; 0 means never recompile (one scene per simulator for the whole run).
+        self.scene_refresh_episodes = int(cfg.get("scene_refresh_episodes", 50))
+        # Seconds a single render may take before this worker dumps its stacks and aborts. A render is ~10 ms;
+        # the failure this guards against took hours. 0 disables the watchdog.
+        self.render_timeout_s = float(cfg.get("render_timeout_s", 120))
+        # One EGL context per renderer (stock MuJoCo) or one per process. Sharing was added when every episode
+        # built a new renderer and the thousands of contexts that produced made the driver abort; with the
+        # scene reuse above there are only `num_envs` contexts per worker, so stock semantics are affordable
+        # again -- and sharing is not sound: four renderers in one context fault the GPU's primitive engine on
+        # a null vertex buffer (Xid 31 @ 0x0), which is the crash and the livelock this env kept hitting.
+        self.share_gl_context = bool(cfg.get("share_gl_context", False))
         # the policy only consumes the observation at the end of a chunk; rendering the intermediate ones costs
         # about 4x the physics. Turn this off only when every frame is needed (video recording).
         self.skip_intermediate_renders = bool(cfg.get("skip_intermediate_renders", True))
@@ -324,7 +480,9 @@ class X1wEnv(gym.Env):
 
         egl_device = _pin_egl_to_own_gpu()
         self._x1w = _import_x1w(self.sim_path)
-        _share_one_gl_context()
+        if self.share_gl_context:
+            _share_one_gl_context()
+        _start_render_watchdog(self.render_timeout_s)
         self.prompts = _load_prompts(str(cfg.get(
             "prompts_path", "/data/nvme0/lingfang/x1w_sim2real_pi05_20261203/code/prompts.py")))
         self.sims = [_OneSim(self, i) for i in range(num_envs)]
@@ -332,7 +490,10 @@ class X1wEnv(gym.Env):
         self._last_obs = None
         self._init_metrics()
         logger.info(f"X1wEnv: {num_envs} sims, bag={self.bag}, tasks={self.tasks}, "
-                    f"max_episode_steps={self.max_episode_steps}, seed={self.seed}, egl_device={egl_device}")
+                    f"max_episode_steps={self.max_episode_steps}, seed={self.seed}, egl_device={egl_device}, "
+                    f"scene_refresh_episodes={self.scene_refresh_episodes}, "
+                    f"share_gl_context={self.share_gl_context}, "
+                    f"render_timeout_s={self.render_timeout_s}")
 
     # ---- plumbing RLinf expects -------------------------------------------
     @property
@@ -369,11 +530,18 @@ class X1wEnv(gym.Env):
 
     def _init_metrics(self):
         self.success_once = np.zeros(self.num_envs, bool)
+        # Which stage of the task an episode reached. `success_once` alone cannot say whether a failed
+        # episode never got the bag to the basket or got it there and failed to let go, and those two
+        # call for opposite fixes.
+        self.grasp_once = np.zeros(self.num_envs, bool)
+        self.goal_once = np.zeros(self.num_envs, bool)
         self.returns = np.zeros(self.num_envs, np.float32)
 
     def _reset_metrics(self, env_idx=None):
         idx = np.arange(self.num_envs) if env_idx is None else np.asarray(env_idx)
         self.success_once[idx] = False
+        self.grasp_once[idx] = False
+        self.goal_once[idx] = False
         self.returns[idx] = 0.0
 
     # ---- observation packing ----------------------------------------------
@@ -421,6 +589,8 @@ class X1wEnv(gym.Env):
             rewards[i], terms[i], truncs[i] = r, term, trunc
             self.returns[i] += r
             self.success_once[i] |= bool(info.get("success"))
+            self.grasp_once[i] |= bool(info.get("grasped"))
+            self.goal_once[i] |= bool(info.get("at_goal"))
             per_info.append(info)
         if self.ignore_terminations:
             terms[:] = False
@@ -430,7 +600,9 @@ class X1wEnv(gym.Env):
             obs = self._last_obs
         infos = dict(success=torch.from_numpy(self.success_once.copy()),
                      episode=dict(r=torch.from_numpy(self.returns.copy()),
-                                  success_once=torch.from_numpy(self.success_once.copy())),
+                                  success_once=torch.from_numpy(self.success_once.copy()),
+                                  grasp_once=torch.from_numpy(self.grasp_once.copy()),
+                                  goal_once=torch.from_numpy(self.goal_once.copy())),
                      per_env=per_info)
         dones = np.logical_or(terms, truncs)
         if dones.any() and auto_reset and self.auto_reset:

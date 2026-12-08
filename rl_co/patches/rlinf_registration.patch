@@ -72,6 +72,33 @@ index f1644a2..8ff2771 100644
      elif env_type == SupportedEnvType.SIMPLE:
          chunk_actions = prepare_actions_for_simple(raw_chunk_actions)
      else:
+diff --git a/rlinf/models/embodiment/modules/explore_noise_net.py b/rlinf/models/embodiment/modules/explore_noise_net.py
+index 4392244..0c93325 100644
+--- a/rlinf/models/embodiment/modules/explore_noise_net.py
++++ b/rlinf/models/embodiment/modules/explore_noise_net.py
+@@ -60,17 +60,22 @@ class ExploreNoiseNet(nn.Module):
+         self.noise_logvar_range = noise_logvar_range
+         noise_logvar_min = self.noise_logvar_range[0]
+         noise_logvar_max = self.noise_logvar_range[1]
++        # Non-persistent on purpose: the range is a configuration choice, not learned state. Saved, it would
++        # travel in the checkpoint, and resuming a run with a narrowed noise_logvar_range would silently
++        # restore the old bounds -- the config change would appear to do nothing.
+         self.register_buffer(
+             "logvar_min",
+             torch.log(torch.tensor(noise_logvar_min**2, dtype=torch.float32)).unsqueeze(
+                 0
+             ),
++            persistent=False,
+         )
+         self.register_buffer(
+             "logvar_max",
+             torch.log(torch.tensor(noise_logvar_max**2, dtype=torch.float32)).unsqueeze(
+                 0
+             ),
++            persistent=False,
+         )
+ 
+     def forward(self, noise_feature: torch.Tensor):
 diff --git a/rlinf/models/embodiment/openpi/dataconfig/__init__.py b/rlinf/models/embodiment/openpi/dataconfig/__init__.py
 index 99af83b..5302280 100644
 --- a/rlinf/models/embodiment/openpi/dataconfig/__init__.py
