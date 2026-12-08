@@ -40,5 +40,11 @@
     "base_commit": "927a06da8f00d7df483459e9039219e076c846de",
     "license": "Apache-2.0",
     "snapshot": "Unmodified MLP.py, config.py, LICENSE and provenance; no data or learned artifacts"
+  },
+  "rl_co": {
+    "repository": "https://github.com/RLinf/RLinf",
+    "base_commit": "c554a1a7e8616b5070a3133a5823ea1713d607d9",
+    "license": "Apache-2.0",
+    "snapshot": "Not a vendor snapshot: only our own new files, kept at their RLinf-relative paths, plus patches/rlinf_registration.patch for the four upstream files we touched. No upstream source is copied."
   }
 }

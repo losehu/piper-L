@@ -1,0 +1,39 @@
+# X1W takeaway-bag manipulation in MuJoCo (rlinf/envs/sim/x1w/x1w_env.py).
+# RL-Co stage 2: a rigid bag only, both directions, scene and bag colour randomized per reset.
+env_type: x1w
+
+total_num_envs: null
+
+auto_reset: True
+ignore_terminations: False
+seed: 0
+group_size: 1
+reward_mode: raw
+wrap_obs_mode: raw
+enable_offload: False
+
+# 30 Hz control. The demonstrations take 26-29 s, so 900 steps (30 s) is a full episode with a little margin;
+# max_steps_per_rollout_epoch must be a multiple of actor.model.num_action_chunks.
+max_episode_steps: 900
+max_steps_per_rollout_epoch: 900
+terminate_on_success: True
+main_image_key: main_images
+
+# --- x1w specifics -------------------------------------------------------------------------------------------
+sim_path: /home/lingfang/x1w_collect                 # the simulator used to collect the SFT data
+prompts_path: /data/nvme0/lingfang/x1w_sim2real_pi05_20261203/code/prompts.py   # the prompts the SFT policy saw
+bag: rigid                                           # RL uses the rigid bag only
+tasks: [forward, reverse]                            # ground -> rear basket, and back
+image_size: 224
+control_fps: 30
+max_reset_attempts: 20
+# Seeds disjoint from the dataset's train/val episodes, so RL never trains on a validation scene.
+seed_range: [7000000, 7999999]
+# Only the last step of a chunk is rendered: the policy never sees the intermediate frames and rendering
+# every one of them costs about 4x the physics. Video recording turns it off.
+skip_intermediate_renders: True
+
+video_cfg:
+  save_video: False
+  info_on_video: True
+  video_base_dir: ${runner.logger.log_path}/video/train
