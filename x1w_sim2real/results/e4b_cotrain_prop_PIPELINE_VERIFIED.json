@@ -1,0 +1,34 @@
+{
+ "passed": true,
+ "exp": "e4b_cotrain_prop",
+ "split_disjoint": true,
+ "counts": {
+  "train_all_sampling": {
+   "len": 3326480,
+   "sim_frames": 3099146,
+   "real_frames": 227334,
+   "real_frame_share": 0.06834070849666915,
+   "real_share_of_20k_draws": 0.07025
+  },
+  "train_all": {
+   "real": {
+    "episodes": 336,
+    "frames": 227334
+   },
+   "sim": {
+    "episodes": 3840,
+    "frames": 3099146
+   }
+  },
+  "val": {
+   "real": {
+    "episodes": 60,
+    "frames": 41828
+   },
+   "sim": {
+    "episodes": 160,
+    "frames": 128680
+   }
+  }
+ }
+}

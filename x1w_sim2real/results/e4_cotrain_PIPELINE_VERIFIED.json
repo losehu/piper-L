@@ -1,0 +1,36 @@
+{
+ "passed": true,
+ "exp": "e4_cotrain",
+ "split_disjoint": true,
+ "counts": {
+  "train_mix": {
+   "len": 6198292,
+   "sim_frames": 3099146,
+   "real_frames": 227334,
+   "real_slots": 3099146,
+   "real_share_of_100k_draws": 0.50005
+  },
+  "train_sim": {
+   "sim": {
+    "episodes": 3840,
+    "frames": 3099146
+   }
+  },
+  "train_real": {
+   "real": {
+    "episodes": 336,
+    "frames": 227334
+   }
+  },
+  "val": {
+   "real": {
+    "episodes": 60,
+    "frames": 41828
+   },
+   "sim": {
+    "episodes": 160,
+    "frames": 128680
+   }
+  }
+ }
+}
